@@ -5,8 +5,8 @@ Tray icon for Linux desktops that checks the signed-in Gmail account for unread 
 - Polls every 60 seconds (`POLL_SECONDS` in `gmail_notify.py`).
 - Tray icon shows the unread inbox count; a warning icon means the last check failed (details on stderr).
 - One popup per new message (subject + sender); more than 3 new messages at once get one summary popup.
-- Tray menu: Open Gmail, Check now, Quit.
-- Read-only access (`gmail.readonly` scope).
+- Tray menu: New emails (submenu of newest 20 unread, `MAX_LISTED`; click one to mark it as read), Open Gmail, Check now, Quit.
+- `gmail.modify` scope (needed to mark mail as read). An older read-only token triggers one browser re-login.
 
 ## System requirements
 
