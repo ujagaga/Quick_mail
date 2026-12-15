@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Tray icon that polls Gmail for unread inbox mail and shows desktop notifications."""
+import html
 import os
 import signal
 import subprocess
@@ -8,17 +9,14 @@ import threading
 import webbrowser
 from email.utils import parseaddr
 
-import gi
-
-gi.require_version("Gtk", "3.0")
-gi.require_version("AyatanaAppIndicator3", "0.1")
-from gi.repository import AyatanaAppIndicator3 as AppIndicator, GLib, Gtk
-
 from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
+from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtGui import QIcon, QPainter
+from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLIENT_SECRETS_FILE = os.path.join(HERE, "client_secret.json")
@@ -52,41 +50,46 @@ def get_credentials():
 
 def notify(title, body=""):
     subprocess.run(["notify-send", "-a", "Gmail", "-i", "mail-unread",
-                    title, GLib.markup_escape_text(body)])
+                    title, html.escape(body)])
 
 
-class App:
+class App(QObject):
+    # poll() runs in a worker thread; signals deliver its results on the GUI thread
+    status = Signal(str, str)
+    mails = Signal(list)
+    recheck = Signal()
+
     def __init__(self):
+        super().__init__()
         self.service = None
         self.seen = None  # unread ids already reported; None until first check
         self.headers = {}  # msg id -> (subject, sender) for unread inbox mail
         self.busy = False
 
-        self.indicator = AppIndicator.Indicator.new(
-            "gmail-notify", "mail-read", AppIndicator.IndicatorCategory.COMMUNICATIONS)
-        self.indicator.set_status(AppIndicator.IndicatorStatus.ACTIVE)
-        menu = Gtk.Menu()
-        self.mail_item = Gtk.MenuItem(label="New emails")
-        self.mail_item.set_submenu(Gtk.Menu())
-        menu.append(self.mail_item)
-        for label, handler in (("Open Gmail", lambda: webbrowser.open(GMAIL_URL)),
-                               ("Check now", self.check),
-                               ("Quit", Gtk.main_quit)):
-            item = Gtk.MenuItem(label=label)
-            item.connect("activate", lambda _item, h=handler: h())
-            menu.append(item)
-        menu.show_all()
-        self.mail_item.hide()
-        self.indicator.set_menu(menu)
+        self.menu = QMenu()
+        self.mail_menu = self.menu.addMenu("New emails")
+        self.mail_menu.setToolTipsVisible(True)
+        self.mail_menu.menuAction().setVisible(False)
+        self.menu.addAction("Open Gmail", lambda: webbrowser.open(GMAIL_URL))
+        self.menu.addAction("Check now", self.check)
+        self.menu.addAction("Quit", QApplication.quit)
+        self.tray = QSystemTrayIcon()
+        self.tray.setContextMenu(self.menu)
+        self.status.connect(self.show)
+        self.mails.connect(self.show_mails)
+        self.recheck.connect(self.check)
+        self.show("mail-read", "")
+        self.tray.show()
 
         self.check()
-        GLib.timeout_add_seconds(POLL_SECONDS, self.check)
+        self.timer = QTimer(self)
+        self.timer.timeout.connect(self.check)
+        self.timer.start(POLL_SECONDS * 1000)
 
     def check(self):
         if not self.busy:
             self.busy = True
             threading.Thread(target=self.poll, daemon=True).start()
-        return True  # keep the timer running
 
     def poll(self):
         try:
@@ -120,33 +123,39 @@ class App:
                     for msg_id in new:
                         notify(*self.headers[msg_id])
             self.seen = ids
-            GLib.idle_add(self.show, "mail-unread" if unread else "mail-read",
-                          str(unread) if unread else "")
-            GLib.idle_add(self.show_mails, [(i, self.headers[i]) for i in listed])
+            self.status.emit("mail-unread" if unread else "mail-read",
+                             str(unread) if unread else "")
+            self.mails.emit([(i, self.headers[i]) for i in listed])
         except Exception as e:  # network/auth failures: show warning, retry next poll
             print(f"gmail-notify: {e}", file=sys.stderr)
             if isinstance(e, RefreshError):
                 self.service = None  # next poll re-runs the browser login
-            GLib.idle_add(self.show, "dialog-warning", "")
+            self.status.emit("dialog-warning", "")
         finally:
             self.busy = False
 
     def show(self, icon, label):
-        self.indicator.set_icon_full(icon, label or "Gmail")
-        self.indicator.set_label(label, "999")
+        pixmap = QIcon.fromTheme(icon).pixmap(64)
+        if label:  # Qt tray icons have no text label, so draw the count onto the icon
+            painter = QPainter(pixmap)
+            font = painter.font()
+            font.setBold(True)
+            font.setPixelSize(32)
+            painter.setFont(font)
+            painter.setPen(Qt.GlobalColor.red)
+            painter.drawText(pixmap.rect(), Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignBottom, label)
+            painter.end()
+        self.tray.setIcon(QIcon(pixmap))
+        self.tray.setToolTip(f"Gmail: {label} unread" if label else "Gmail")
 
     def show_mails(self, mails):
-        submenu = Gtk.Menu()
+        self.mail_menu.clear()
         for msg_id, (subject, sender) in mails:
-            item = Gtk.ImageMenuItem(label=f"{subject} — {parseaddr(sender)[0] or sender}")
-            item.set_image(Gtk.Image.new_from_icon_name("mail-mark-read", Gtk.IconSize.MENU))
-            item.set_always_show_image(True)
-            item.set_tooltip_text("Mark as read")
-            item.connect("activate", lambda _item, i=msg_id: self.mark_read(i))
-            submenu.append(item)
-        submenu.show_all()
-        self.mail_item.set_submenu(submenu)
-        self.mail_item.set_visible(bool(mails))
+            text = f"{subject} — {parseaddr(sender)[0] or sender}".replace("&", "&&")  # & marks shortcuts
+            action = self.mail_menu.addAction(QIcon.fromTheme("mail-mark-read"), text)
+            action.setToolTip("Mark as read")
+            action.triggered.connect(lambda _checked=False, i=msg_id: self.mark_read(i))
+        self.mail_menu.menuAction().setVisible(bool(mails))
 
     def mark_read(self, msg_id):
         def run():
@@ -155,11 +164,13 @@ class App:
                     userId="me", id=msg_id, body={"removeLabelIds": ["UNREAD"]}).execute()
             except Exception as e:
                 print(f"gmail-notify: {e}", file=sys.stderr)
-            GLib.idle_add(lambda: self.check() and False)
+            self.recheck.emit()
         threading.Thread(target=run, daemon=True).start()
 
 
 if __name__ == "__main__":
     signal.signal(signal.SIGINT, signal.SIG_DFL)
+    qt_app = QApplication(sys.argv)
+    qt_app.setQuitOnLastWindowClosed(False)
     app = App()
-    Gtk.main()
+    sys.exit(qt_app.exec())

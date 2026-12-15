@@ -10,13 +10,19 @@ Tray icon for Linux desktops that checks the signed-in Gmail account for unread 
 
 ## System requirements
 
-Python 3.9+, GTK 3 and Ayatana AppIndicator GObject bindings, and `notify-send`. On Debian/Ubuntu:
+Python 3.9+, PySide6 (Qt 6), and `notify-send`. On Arch-based systems:
 
 ```bash
-sudo apt install python3-gi gir1.2-gtk-3.0 gir1.2-ayatanaappindicator3-0.1 libnotify-bin
+sudo pacman -S pyside6 libnotify
 ```
 
-The desktop panel must support AppIndicator/StatusNotifier icons (XFCE: Indicator Plugin or Status Tray Plugin).
+On Debian/Ubuntu:
+
+```bash
+sudo apt install python3-pyside6.qtwidgets libnotify-bin
+```
+
+The desktop panel must show system tray icons (KDE Plasma does natively; XFCE: Status Tray Plugin).
 
 ## Install
 
@@ -24,7 +30,7 @@ The desktop panel must support AppIndicator/StatusNotifier icons (XFCE: Indicato
 ./install.sh
 ```
 
-This creates `.venv` with access to the system `gi` package and installs `requirements.txt`. It is safe to re-run; it also repairs a venv created without system site packages.
+This creates `.venv` with access to the system PySide6 package and installs `requirements.txt`. It is safe to re-run; it also repairs a venv created without system site packages.
 
 ## Google OAuth client
 
