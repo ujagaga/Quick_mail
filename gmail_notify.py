@@ -17,8 +17,8 @@ from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
 from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QPainter
-from PySide6.QtWidgets import (QApplication, QLabel, QListWidget, QListWidgetItem, QMenu,
-                               QSystemTrayIcon, QVBoxLayout, QWidget)
+from PySide6.QtWidgets import (QApplication, QHeaderView, QMenu, QPushButton, QSystemTrayIcon,
+                               QTableWidget, QTableWidgetItem, QVBoxLayout, QWidget)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLIENT_SECRETS_FILE = os.path.join(HERE, "client_secret.json")
@@ -62,30 +62,39 @@ class MailPopup(QWidget):
         super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
         self.act = act
         layout = QVBoxLayout(self)
-        self.lists = []
-        for title, trash in (("Mark as read", False), ("Delete", True)):
-            layout.addWidget(QLabel(f"<b>{title}</b>"))
-            lw = QListWidget()
-            lw.itemClicked.connect(lambda item, t=trash: self.clicked(item, t))
-            layout.addWidget(lw)
-            self.lists.append(lw)
-        self.resize(450, 500)
+        self.table = QTableWidget(0, 3)  # mail text, "Set as read" button, "Delete" button
+        self.table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        self.table.setSelectionMode(QTableWidget.SelectionMode.NoSelection)
+        self.table.setShowGrid(False)
+        self.table.setWordWrap(False)
+        self.table.verticalHeader().hide()
+        header = self.table.horizontalHeader()
+        header.hide()
+        header.setSectionResizeMode(QHeaderView.ResizeMode.ResizeToContents)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self.table)
+        self.resize(600, 500)
 
     def set_mails(self, mails):
-        for lw in self.lists:
-            lw.clear()
-            for msg_id, text in mails:
-                item = QListWidgetItem(text)
-                item.setData(Qt.ItemDataRole.UserRole, msg_id)
-                lw.addItem(item)
+        self.table.setRowCount(0)
+        self.table.setRowCount(len(mails))
+        for row, (msg_id, text) in enumerate(mails):
+            item = QTableWidgetItem(text)
+            item.setData(Qt.ItemDataRole.UserRole, msg_id)
+            self.table.setItem(row, 0, item)
+            for col, icon, label, trash in ((1, "dialog-ok-apply", "Set as read", False),
+                                            (2, "edit-delete", "Delete", True)):
+                button = QPushButton(QIcon.fromTheme(icon), "")
+                button.setToolTip(label)
+                button.clicked.connect(
+                    lambda _checked=False, i=msg_id, t=trash: self.clicked(i, t))
+                self.table.setCellWidget(row, col, button)
 
-    def clicked(self, item, trash):
-        msg_id = item.data(Qt.ItemDataRole.UserRole)
-        for lw in self.lists:  # drop it from both lists now; the recheck confirms
-            for row in range(lw.count()):
-                if lw.item(row).data(Qt.ItemDataRole.UserRole) == msg_id:
-                    lw.takeItem(row)
-                    break
+    def clicked(self, msg_id, trash):
+        for row in range(self.table.rowCount()):  # drop it now; the recheck confirms
+            if self.table.item(row, 0).data(Qt.ItemDataRole.UserRole) == msg_id:
+                self.table.removeRow(row)
+                break
         self.act(msg_id, trash)
 
     def changeEvent(self, event):  # close when focus moves elsewhere
