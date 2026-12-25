@@ -2,6 +2,7 @@
 """Tray icon that polls Gmail for unread inbox mail and shows desktop notifications."""
 import html
 import os
+import queue
 import signal
 import subprocess
 import sys
@@ -14,9 +15,10 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
 from googleapiclient.discovery import build
-from PySide6.QtCore import QObject, Qt, QTimer, Signal
+from PySide6.QtCore import QEvent, QObject, Qt, QTimer, Signal
 from PySide6.QtGui import QIcon, QPainter
-from PySide6.QtWidgets import QApplication, QMenu, QSystemTrayIcon
+from PySide6.QtWidgets import (QApplication, QLabel, QListWidget, QListWidgetItem, QMenu,
+                               QSystemTrayIcon, QVBoxLayout, QWidget)
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 CLIENT_SECRETS_FILE = os.path.join(HERE, "client_secret.json")
@@ -53,6 +55,45 @@ def notify(title, body=""):
                     title, html.escape(body)])
 
 
+class MailPopup(QWidget):
+    """Window opened by left-clicking the tray icon; stays open across clicks, unlike the menu."""
+
+    def __init__(self, act):
+        super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint)
+        self.act = act
+        layout = QVBoxLayout(self)
+        self.lists = []
+        for title, trash in (("Mark as read", False), ("Delete", True)):
+            layout.addWidget(QLabel(f"<b>{title}</b>"))
+            lw = QListWidget()
+            lw.itemClicked.connect(lambda item, t=trash: self.clicked(item, t))
+            layout.addWidget(lw)
+            self.lists.append(lw)
+        self.resize(450, 500)
+
+    def set_mails(self, mails):
+        for lw in self.lists:
+            lw.clear()
+            for msg_id, text in mails:
+                item = QListWidgetItem(text)
+                item.setData(Qt.ItemDataRole.UserRole, msg_id)
+                lw.addItem(item)
+
+    def clicked(self, item, trash):
+        msg_id = item.data(Qt.ItemDataRole.UserRole)
+        for lw in self.lists:  # drop it from both lists now; the recheck confirms
+            for row in range(lw.count()):
+                if lw.item(row).data(Qt.ItemDataRole.UserRole) == msg_id:
+                    lw.takeItem(row)
+                    break
+        self.act(msg_id, trash)
+
+    def changeEvent(self, event):  # close when focus moves elsewhere
+        if event.type() == QEvent.Type.ActivationChange and not self.isActiveWindow():
+            self.hide()
+        super().changeEvent(event)
+
+
 class App(QObject):
     # poll() runs in a worker thread; signals deliver its results on the GUI thread
     status = Signal(str, str)
@@ -65,16 +106,22 @@ class App(QObject):
         self.seen = None  # unread ids already reported; None until first check
         self.headers = {}  # msg id -> (subject, sender) for unread inbox mail
         self.busy = False
+        self.api_lock = threading.Lock()  # httplib2 under self.service is not thread-safe
+        self.actions = queue.Queue()  # (msg_id, trash) clicks, run in order by one worker
+        threading.Thread(target=self.run_actions, daemon=True).start()
 
         self.menu = QMenu()
-        self.mail_menu = self.menu.addMenu("New emails")
-        self.mail_menu.setToolTipsVisible(True)
-        self.mail_menu.menuAction().setVisible(False)
+        self.read_menu = self.menu.addMenu(QIcon.fromTheme("mail-mark-read"), "Mark as read")
+        self.delete_menu = self.menu.addMenu(QIcon.fromTheme("edit-delete"), "Delete")
+        for m in (self.read_menu, self.delete_menu):
+            m.menuAction().setVisible(False)
         self.menu.addAction("Open Gmail", lambda: webbrowser.open(GMAIL_URL))
         self.menu.addAction("Check now", self.check)
         self.menu.addAction("Quit", QApplication.quit)
         self.tray = QSystemTrayIcon()
         self.tray.setContextMenu(self.menu)
+        self.popup = MailPopup(self.act)
+        self.tray.activated.connect(self.tray_clicked)
         self.status.connect(self.show)
         self.mails.connect(self.show_mails)
         self.recheck.connect(self.check)
@@ -92,16 +139,21 @@ class App(QObject):
             threading.Thread(target=self.poll, daemon=True).start()
 
     def poll(self):
+        self.api_lock.acquire()
         try:
             if self.service is None:
                 self.service = build("gmail", "v1", credentials=get_credentials(),
                                      cache_discovery=False)
             users = self.service.users()
-            unread = users.labels().get(userId="me", id="INBOX").execute()["messagesUnread"]
-            id_list = [m["id"] for m in users.messages().list(
-                userId="me", q="is:unread in:inbox").execute().get("messages", [])]
-            ids = set(id_list)
-            listed = id_list[:MAX_LISTED]
+            unread = users.labels().get(userId="me", id="INBOX").execute()["threadsUnread"]
+            msgs = users.messages().list(
+                userId="me", q="is:unread in:inbox").execute().get("messages", [])
+            ids = {m["id"] for m in msgs}
+            thread_of = {m["id"]: m["threadId"] for m in msgs}
+            newest = {}  # thread id -> its newest unread message id (list is newest first)
+            for m in msgs:
+                newest.setdefault(m["threadId"], m["id"])
+            listed = list(newest.values())[:MAX_LISTED]
             new = set() if self.seen is None else ids - self.seen
             popups = [i for i in new if i not in listed] if len(new) <= MAX_POPUPS else []
             for msg_id in listed + popups:
@@ -115,7 +167,7 @@ class App(QObject):
 
             if self.seen is None:
                 if unread:
-                    notify(f"{unread} unread message(s)")
+                    notify(f"{unread} unread conversation(s)")
             else:
                 if len(new) > MAX_POPUPS:
                     notify(f"{len(new)} new messages")
@@ -125,13 +177,14 @@ class App(QObject):
             self.seen = ids
             self.status.emit("mail-unread" if unread else "mail-read",
                              str(unread) if unread else "")
-            self.mails.emit([(i, self.headers[i]) for i in listed])
+            self.mails.emit([(thread_of[i], self.headers[i]) for i in listed])
         except Exception as e:  # network/auth failures: show warning, retry next poll
             print(f"gmail-notify: {e}", file=sys.stderr)
             if isinstance(e, RefreshError):
                 self.service = None  # next poll re-runs the browser login
             self.status.emit("dialog-warning", "")
         finally:
+            self.api_lock.release()
             self.busy = False
 
     def show(self, icon, label):
@@ -149,23 +202,41 @@ class App(QObject):
         self.tray.setToolTip(f"Gmail: {label} unread" if label else "Gmail")
 
     def show_mails(self, mails):
-        self.mail_menu.clear()
-        for msg_id, (subject, sender) in mails:
-            text = f"{subject} — {parseaddr(sender)[0] or sender}".replace("&", "&&")  # & marks shortcuts
-            action = self.mail_menu.addAction(QIcon.fromTheme("mail-mark-read"), text)
-            action.setToolTip("Mark as read")
-            action.triggered.connect(lambda _checked=False, i=msg_id: self.mark_read(i))
-        self.mail_menu.menuAction().setVisible(bool(mails))
+        if self.actions.unfinished_tasks:  # stale: would bring back mail still queued
+            return
+        texts = [(i, f"{subject} — {parseaddr(sender)[0] or sender}") for i, (subject, sender) in mails]
+        self.popup.set_mails(texts)
+        for menu, trash in ((self.read_menu, False), (self.delete_menu, True)):
+            menu.clear()
+            for msg_id, text in texts:
+                menu.addAction(text.replace("&", "&&"),  # & marks shortcuts
+                               lambda _checked=False, i=msg_id, t=trash: self.act(i, t))
+            menu.menuAction().setVisible(bool(mails))
 
-    def mark_read(self, msg_id):
-        def run():
-            try:
-                self.service.users().messages().modify(
-                    userId="me", id=msg_id, body={"removeLabelIds": ["UNREAD"]}).execute()
-            except Exception as e:
-                print(f"gmail-notify: {e}", file=sys.stderr)
-            self.recheck.emit()
-        threading.Thread(target=run, daemon=True).start()
+    def tray_clicked(self, reason):
+        if reason == QSystemTrayIcon.ActivationReason.Trigger:  # left click
+            self.popup.show()
+            self.popup.activateWindow()
+
+    def act(self, thread_id, trash=False):  # mark conversation as read, or move it to Trash
+        self.actions.put((thread_id, trash))
+
+    def run_actions(self):
+        while True:
+            thread_id, trash = self.actions.get()
+            with self.api_lock:
+                try:
+                    threads = self.service.users().threads()
+                    if trash:
+                        threads.trash(userId="me", id=thread_id).execute()
+                    else:
+                        threads.modify(userId="me", id=thread_id,
+                                       body={"removeLabelIds": ["UNREAD"]}).execute()
+                except Exception as e:
+                    print(f"gmail-notify: {e}", file=sys.stderr)
+            self.actions.task_done()
+            if not self.actions.unfinished_tasks:  # queue drained: refresh once
+                self.recheck.emit()
 
 
 if __name__ == "__main__":
