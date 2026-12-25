@@ -13,7 +13,7 @@ import gi
 
 gi.require_version("Gtk", "3.0")
 gi.require_version("AyatanaAppIndicator3", "0.1")
-from gi.repository import AyatanaAppIndicator3 as AppIndicator, GLib, Gtk
+from gi.repository import AyatanaAppIndicator3 as AppIndicator, GLib, Gtk, Pango
 
 from google.auth.exceptions import RefreshError
 from google.auth.transport.requests import Request
@@ -62,39 +62,34 @@ class MailWindow(Gtk.Window):
     def __init__(self, act):
         super().__init__(title="Gmail")
         self.act = act
-        self.set_default_size(450, 500)
+        self.set_default_size(600, 500)
         self.connect("delete-event", lambda *_: self.hide_on_delete())  # keep for reuse
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6, border_width=6)
-        self.lists = []
-        for title, trash in (("Mark as read", False), ("Delete", True)):
-            label = Gtk.Label(xalign=0)
-            label.set_markup(f"<b>{title}</b>")
-            box.pack_start(label, False, False, 0)
-            lb = Gtk.ListBox()
-            lb.connect("row-activated", lambda _lb, row, t=trash: self.clicked(row, t))
-            scrolled = Gtk.ScrolledWindow()
-            scrolled.add(lb)
-            box.pack_start(scrolled, True, True, 0)
-            self.lists.append(lb)
-        self.add(box)
+        self.list = Gtk.ListBox(selection_mode=Gtk.SelectionMode.NONE)
+        scrolled = Gtk.ScrolledWindow(border_width=6)
+        scrolled.add(self.list)
+        scrolled.show_all()
+        self.add(scrolled)
 
     def set_mails(self, mails):
-        for lb in self.lists:
-            for row in lb.get_children():
-                lb.remove(row)
-            for thread_id, text in mails:
-                row = Gtk.ListBoxRow()
-                row.thread_id = thread_id
-                row.add(Gtk.Label(label=text, xalign=0))
-                lb.add(row)
-            lb.show_all()
+        for row in self.list.get_children():
+            self.list.remove(row)
+        for thread_id, text in mails:
+            row = Gtk.ListBoxRow(activatable=False)
+            box = Gtk.Box()
+            box.pack_start(Gtk.Label(label=text, xalign=0, ellipsize=Pango.EllipsizeMode.END),
+                           True, True, 0)
+            for icon, tooltip, trash in (("object-select-symbolic", "Set as read", False),
+                                         ("edit-delete", "Delete", True)):
+                button = Gtk.Button.new_from_icon_name(icon, Gtk.IconSize.BUTTON)
+                button.set_tooltip_text(tooltip)
+                button.connect("clicked", lambda _b, r=row, i=thread_id, t=trash: self.clicked(r, i, t))
+                box.pack_start(button, False, False, 0)
+            row.add(box)
+            self.list.add(row)
+        self.list.show_all()
 
-    def clicked(self, row, trash):
-        thread_id = row.thread_id
-        for lb in self.lists:  # drop it from both lists now; the recheck confirms
-            for r in lb.get_children():
-                if r.thread_id == thread_id:
-                    lb.remove(r)
+    def clicked(self, row, thread_id, trash):
+        self.list.remove(row)  # drop it now; the recheck confirms
         self.act(thread_id, trash)
 
 
